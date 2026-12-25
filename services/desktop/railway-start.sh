@@ -58,6 +58,7 @@ readonly SELKIES_CHECK_INTERVAL=30
 readonly SELKIES_MAX_FAILURES=6
 readonly PRESSURE_FILE="/sys/fs/cgroup/memory.pressure"
 readonly PRESSURE_LIMIT=5
+readonly STALL_MIN_US=100000 # 5 % of the 2 s between checks
 readonly APP_CHECK_INTERVAL=2
 readonly PRESSURE_MAX_CHECKS=2
 readonly APP_OOM_SCORE=500
@@ -365,12 +366,17 @@ mark_apps() {
 }
 
 # Share of the last 10 s in which every process waited for memory, in PRESSURE.
+# That average falls slowly after memory is freed, so it only counts while the
+# total stall time (in microseconds, kept in STALLED) still grows.
 read_pressure() {
-  local kind avg10 _
+  local kind avg10 total _
   PRESSURE=0
-  while read -r kind avg10 _; do
+  while read -r kind avg10 _ _ total; do
     if [[ "$kind" == full && "$avg10" =~ ^avg10=([0-9]+) ]]; then
-      PRESSURE="${BASH_REMATCH[1]}"
+      if (( ${total#total=} - STALLED >= STALL_MIN_US )); then
+        PRESSURE="${avg10#avg10=}" PRESSURE="${PRESSURE%%.*}"
+      fi
+      STALLED="${total#total=}"
     fi
   done 2> /dev/null < "$PRESSURE_FILE"
 }
@@ -380,7 +386,7 @@ read_pressure() {
 # program code from disk, before the kernel's OOM killer acts. /healthz then
 # times out and Railway restarts everything, so the largest app is closed first.
 guard_memory() {
-  local APP_PID="" APP_NAME="" PRESSURE=0 checks=0
+  local APP_PID="" APP_NAME="" PRESSURE=0 STALLED=0 checks=0
   set +e
   exec {TIMER_FD}<> "${READY_DIR}/guard-timer"
   while true; do
