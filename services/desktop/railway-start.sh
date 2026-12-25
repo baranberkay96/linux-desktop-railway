@@ -21,6 +21,12 @@
 #     steps and services (Xvfb, D-Bus, PulseAudio, nginx, Selkies, XFCE,
 #     cron) start in their declared order, and s6-supervise restarts any
 #     service that dies.
+#     Selkies is then watched: /healthz turns healthy once it has answered,
+#     and a Selkies that hangs is restarted on its own. Railway keeps calling
+#     /healthz on a live deploy and kills the whole container when it fails,
+#     so a busy desktop must not make it fail.
+#     When memory pressure stalls the container, the largest desktop app is
+#     closed (guard_memory).
 #  6. Reinstalls requested apt packages in the background.
 #  7. SIGTERM: services go down in order, s6-svscan stops, exit 0. If
 #     s6-svscan dies on its own, exit 1 so Railway restarts the container.
@@ -44,6 +50,18 @@ readonly DEFAULT_USER="debian"
 readonly DEFAULT_SHM_SIZE="1G"
 readonly SVSCAN_START_TRIES=100
 readonly STOP_TIMEOUT_MS=10000
+readonly READY_DIR="/run/railway-desktop"
+readonly READY_FILE="${READY_DIR}/ready"
+readonly SELKIES_SERVICE="${SCANDIR}/svc-selkies"
+readonly SELKIES_START_INTERVAL=2
+readonly SELKIES_CHECK_INTERVAL=30
+readonly SELKIES_MAX_FAILURES=6
+readonly PRESSURE_FILE="/sys/fs/cgroup/memory.pressure"
+readonly PRESSURE_LIMIT=5
+readonly APP_CHECK_INTERVAL=2
+readonly PRESSURE_MAX_CHECKS=2
+readonly APP_OOM_SCORE=500
+readonly APP_MIN_PAGES=4096 # 16 MiB in 4 KiB pages
 
 case ":${PATH}:" in
   *:/command:*) ;;
@@ -54,12 +72,21 @@ readonly S6_PATH="$PATH"
 
 SVSCAN_PID=""
 STAGE2_PID=""
+WATCH_PID=""
+GUARD_PID=""
 
 log() { printf '[railway-start] %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
 is_port() {
   [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 ))
+}
+
+# free_port FIRST USED...: the first port from FIRST upwards not in USED.
+free_port() {
+  local port="$1" used=" ${*:2} "
+  while [[ "$used" == *" ${port} "* ]]; do port=$(( port + 1 )); done
+  printf '%s\n' "$port"
 }
 
 # A failed start leaves the user with a dead deploy, so unusable values are
@@ -86,9 +113,16 @@ validate_settings() {
     log "WARNING: CUSTOM_WS_PORT must be a port number (got '${ws_port}'). Using ${DEFAULT_WS_PORT}."
     ws_port="$DEFAULT_WS_PORT"
   fi
+  # Railway checks and routes to PORT, so PORT stays and the internal ports move.
+  # Not possible for 3001: init-nginx rewrites that number in its site file.
+  if (( PORT == DEFAULT_HTTPS_PORT )); then
+    log "WARNING: PORT ${DEFAULT_HTTPS_PORT} is reserved. Using ${DEFAULT_PORT}: set PORT to ${DEFAULT_PORT} in the service Variables."
+    PORT="$DEFAULT_PORT"
+  fi
   if (( PORT == https_port || PORT == ws_port || https_port == ws_port )); then
-    log "WARNING: PORT ${PORT}, CUSTOM_HTTPS_PORT ${https_port} and CUSTOM_WS_PORT ${ws_port} must differ. Using ${DEFAULT_PORT}, ${DEFAULT_HTTPS_PORT} and ${DEFAULT_WS_PORT}."
-    PORT="$DEFAULT_PORT" https_port="$DEFAULT_HTTPS_PORT" ws_port="$DEFAULT_WS_PORT"
+    https_port="$(free_port "$DEFAULT_HTTPS_PORT" "$PORT")"
+    ws_port="$(free_port "$DEFAULT_WS_PORT" "$PORT" "$https_port")"
+    log "WARNING: PORT ${PORT}, CUSTOM_HTTPS_PORT and CUSTOM_WS_PORT must differ. Using ${https_port} and ${ws_port} for the last two."
   fi
   export CUSTOM_HTTPS_PORT="$https_port" CUSTOM_WS_PORT="$ws_port"
   if [[ -n "${CUSTOM_PORT:-}" && "${CUSTOM_PORT}" != "$PORT" ]]; then
@@ -179,7 +213,9 @@ prepare_s6_runtime() {
   if [[ ! -L /var/run ]]; then
     log "WARNING: /var/run is not a symlink to /run."
   fi
-  rm -rf "$S6_RUN_DIR" "$SCANDIR" /run/uncaught-logs "$S6_LIVE" "${S6_LIVE}":*
+  rm -rf "$S6_RUN_DIR" "$SCANDIR" /run/uncaught-logs "$S6_LIVE" "${S6_LIVE}":* "$READY_DIR"
+  install -d -m 0755 "$READY_DIR"
+  mkfifo -m 0600 "${READY_DIR}/watch-timer" "${READY_DIR}/guard-timer"
   install -d -m 0755 "$S6_RUN_DIR" "$SCANDIR" "${S6_RUN_DIR}/basedir/bin"
   # Same path as s6-overlay's halt, for scripts that stop the container with it.
   printf '#!/bin/sh\nexec /command/s6-svscanctl -t %s\n' "$SCANDIR" > "${S6_RUN_DIR}/basedir/bin/halt"
@@ -260,8 +296,114 @@ stage2() {
   nice -n 10 /usr/local/bin/railway-apt-restore &
 }
 
+# The two background loops below use bash builtins only. Starting a program can
+# fail when the container is out of processes, which ends a bash subshell, and
+# stalls when it is out of memory.
+
+# pause SECONDS: sleep without a process. Needs an open TIMER_FD.
+pause() {
+  read -r -t "$1" -u "$TIMER_FD" || true
+}
+
+selkies_answers() {
+  local fd status=""
+  { exec {fd}<> "/dev/tcp/127.0.0.1/${CUSTOM_WS_PORT}"; } 2> /dev/null || return 1
+  printf 'GET %sapi/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "${SUBFOLDER:-/}" >&"$fd" 2> /dev/null
+  read -r -t 10 -u "$fd" status
+  exec {fd}>&-
+  [[ "$status" == HTTP/*" 200"* ]]
+}
+
+# Marks the desktop ready for /healthz after Selkies' first answer, then
+# restarts only Selkies when it stays silent.
+watch_selkies() {
+  local failures=0
+  set +e
+  trap '' PIPE
+  exec {TIMER_FD}<> "${READY_DIR}/watch-timer"
+  until selkies_answers; do pause "$SELKIES_START_INTERVAL"; done
+  : > "$READY_FILE"
+  while true; do
+    pause "$SELKIES_CHECK_INTERVAL"
+    if selkies_answers; then
+      failures=0
+    elif (( ++failures >= SELKIES_MAX_FAILURES )); then
+      log "WARNING: Selkies has not answered for $(( failures * SELKIES_CHECK_INTERVAL )) s. Restarting it; the desktop session keeps running."
+      # What "s6-svc -k" sends: SIGKILL, because a hung process may ignore
+      # SIGTERM. s6 starts Selkies again.
+      printf 'k' 1<> "${SELKIES_SERVICE}/supervise/control"
+      failures=0
+    fi
+  done
+}
+
+# Gives every larger app a high OOM score and puts the largest one in APP_PID
+# and APP_NAME. The parts of the desktop itself, shells and package installs are
+# left alone. Without this the kernel ends Selkies or the desktop session first:
+# each is bigger than a single browser tab. An inherited score does not work,
+# because Chromium resets its own.
+mark_apps() {
+  local dir name pages adj largest=0
+  APP_PID="" APP_NAME=""
+  for dir in /proc/[0-9]*; do
+    { read -r _ pages _ < "${dir}/statm" && read -r name < "${dir}/comm" && read -r adj < "${dir}/oom_score_adj"; } 2> /dev/null || continue
+    (( pages >= APP_MIN_PAGES )) || continue
+    case "$name" in
+      selkies* | Xvfb | nginx | pulseaudio | s6-* | catatonit | podman-init | cupsd | polkitd | udisksd | cron) continue ;;
+      xfce* | xfwm* | xfdesktop | xfsettingsd | xfconfd | wrapper-*) continue ;;
+      dbus-* | gvfs* | at-spi* | xdg-* | polkit* | startwm* | bash | sh | sudo) continue ;;
+      apt* | dpkg*) continue ;;
+    esac
+    if (( adj < APP_OOM_SCORE )); then
+      { printf '%s' "$APP_OOM_SCORE" > "${dir}/oom_score_adj"; } 2> /dev/null
+    fi
+    if (( pages > largest )); then
+      largest="$pages" APP_PID="${dir#/proc/}" APP_NAME="$name"
+    fi
+  done
+}
+
+# Share of the last 10 s in which every process waited for memory, in PRESSURE.
+read_pressure() {
+  local kind avg10 _
+  PRESSURE=0
+  while read -r kind avg10 _; do
+    if [[ "$kind" == full && "$avg10" =~ ^avg10=([0-9]+) ]]; then
+      PRESSURE="${BASH_REMATCH[1]}"
+    fi
+  done 2> /dev/null < "$PRESSURE_FILE"
+}
+
+# Keeps the desktop itself alive when apps need more memory than there is.
+# Just below its memory limit a container can also stall for minutes, re-reading
+# program code from disk, before the kernel's OOM killer acts. /healthz then
+# times out and Railway restarts everything, so the largest app is closed first.
+guard_memory() {
+  local APP_PID="" APP_NAME="" PRESSURE=0 checks=0
+  set +e
+  exec {TIMER_FD}<> "${READY_DIR}/guard-timer"
+  while true; do
+    pause "$APP_CHECK_INTERVAL"
+    mark_apps
+    read_pressure
+    if (( PRESSURE < PRESSURE_LIMIT )); then
+      checks=0
+    elif (( ++checks >= PRESSURE_MAX_CHECKS )) && [[ -n "$APP_PID" ]]; then
+      log "WARNING: out of memory: closing '${APP_NAME}' (pid ${APP_PID}) to keep the desktop responsive. Give the service more RAM to run more apps."
+      kill -KILL "$APP_PID" 2> /dev/null
+      checks=0
+    fi
+  done
+}
+
 # shellcheck disable=SC2329 # called from the signal trap
 stop_services() {
+  if [[ -n "$GUARD_PID" ]]; then
+    kill "$GUARD_PID" 2> /dev/null || true
+  fi
+  if [[ -n "$WATCH_PID" ]]; then
+    kill "$WATCH_PID" 2> /dev/null || true
+  fi
   if [[ -n "$STAGE2_PID" ]] && kill -0 "$STAGE2_PID" 2> /dev/null; then
     log "Startup still running: stopping all supervised processes."
   elif [[ -e "$S6_LIVE" ]]; then
@@ -304,6 +446,10 @@ main() {
   start_svscan
   stage2 &
   STAGE2_PID=$!
+  watch_selkies &
+  WATCH_PID=$!
+  guard_memory &
+  GUARD_PID=$!
   supervise
 }
 

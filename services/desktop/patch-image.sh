@@ -14,7 +14,8 @@
 #     railway-start writes /etc/nginx/.htpasswd before nginx starts.
 #  2. Both server blocks get an Origin check (cross-site requests carrying
 #     the browser's cached login are refused), anti-framing headers, and an
-#     unauthenticated /healthz that proxies to Selkies' /api/health.
+#     unauthenticated /healthz that is healthy once railway-start has seen
+#     Selkies answer.
 #  3. nginx.conf: 2 workers instead of "auto" (one per host CPU, which on
 #     Railway's large hosts means dozens of processes), no CPU pinning, and
 #     the error log on stderr so it reaches the Railway logs.
